@@ -628,13 +628,19 @@ static const wchar_t* PM2_RPC_PIPE = L"\\\\.\\pipe\\rpc.sock";
 //
 // Opening and immediately closing the pipe is a plain connect/disconnect, which
 // the daemon already handles for every CLI that exits, so probing is safe.
-static bool pm2PipeReachable() {
+// 0 when the endpoint accepts a connection, otherwise the Win32 error from
+// CreateFileW. ERROR_ACCESS_DENIED here has a concrete cause worth naming in
+// the UI: a lower-integrity process probing a daemon running at a higher
+// integrity level (see currentProcessIntegrityRid below).
+static DWORD pm2PipeProbe() {
     HANDLE h = CreateFileW(PM2_RPC_PIPE, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                            OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    if (h == INVALID_HANDLE_VALUE) return GetLastError();
     CloseHandle(h);
-    return true;
+    return 0;
 }
+
+static bool pm2PipeReachable() { return pm2PipeProbe() == 0; }
 
 // Circuit breaker. When the daemon cannot be brought up, hammering it on every
 // poll is what turns a broken daemon into a spawn storm: each failed command
@@ -674,15 +680,30 @@ static bool nodeDaemonRunning() {
 // a .js file to CreateProcess always fails with ERROR_BAD_EXE_FORMAT — that
 // fallback used to look implemented but could never run.
 static bool nodePm2Cmd(const std::wstring& ver, std::wstring& exe, std::wstring& argPrefix) {
-    std::wstring verDir = compBinDirVer(Comp::Nodejs, ver);
-    std::wstring cmd = joinPath(verDir, L"pm2.cmd");
-    if (fileExists(cmd)) { exe = cmd; argPrefix.clear(); return true; }
-    std::wstring js = joinPath(verDir, L"node_modules\\pm2\\bin\\pm2.js");
-    if (fileExists(js)) {
-        exe = joinPath(verDir, L"node.exe");
-        if (!fileExists(exe)) return false;
-        argPrefix = L"\"" + toForward(js) + L"\" ";
-        return true;
+    auto tryDir = [&](const std::wstring& v) -> bool {
+        std::wstring verDir = compBinDirVer(Comp::Nodejs, v);
+        std::wstring cmd = joinPath(verDir, L"pm2.cmd");
+        if (fileExists(cmd)) { exe = cmd; argPrefix.clear(); return true; }
+        std::wstring js = joinPath(verDir, L"node_modules\\pm2\\bin\\pm2.js");
+        if (fileExists(js)) {
+            std::wstring node = joinPath(verDir, L"node.exe");
+            if (!fileExists(node)) return false;
+            exe = node;
+            argPrefix = L"\"" + toForward(js) + L"\" ";
+            return true;
+        }
+        return false;
+    };
+    // 1) The configured version's own pm2.
+    if (tryDir(ver)) return true;
+    // 2) Official Node zips ship no pm2, so a freshly installed version has
+    //    none of its own (the recurring "resurrect 失败" on this machine).
+    //    Reuse an installed sibling version's copy before consulting PATH:
+    //    PATH may carry nothing usable, or may point at a directory that is
+    //    older than anything installed here.
+    for (const auto& v : compVersions(Comp::Nodejs)) {
+        if (v == ver) continue;
+        if (tryDir(v)) return true;
     }
     // fall back to pm2 in system PATH (global npm install)
     wchar_t buf[4096];
@@ -741,70 +762,121 @@ static bool waitForPm2Daemon(int timeoutMs) {
     return nodeDaemonRunning();
 }
 
+// The current process token's integrity RID (0x1000 Low, 0x2000 Medium,
+// 0x3000 High), or 0 when it cannot be queried. Windows lowers the token to
+// the executable file's integrity label: an executable under a Low-labeled
+// directory runs at Low and can neither connect to the pm2 daemon's Medium/
+// High pipe nor append to the existing pm2.log / pm2.pid in %USERPROFILE%
+// (connect EPERM + open EPERM). Surface that as a real cause in the error.
+static DWORD currentProcessIntegrityRid() {
+    struct MandatoryLabel { SID_AND_ATTRIBUTES Label; };
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return 0;
+    DWORD len = 0;
+    GetTokenInformation(tok, (TOKEN_INFORMATION_CLASS)25 /* TokenIntegrityLevel */,
+                        nullptr, 0, &len);
+    DWORD rid = 0;
+    if (len > 0) {
+        std::vector<BYTE> buf(len);
+        if (GetTokenInformation(tok, (TOKEN_INFORMATION_CLASS)25, buf.data(), len, &len)) {
+            MandatoryLabel* ml = reinterpret_cast<MandatoryLabel*>(buf.data());
+            PUCHAR count = GetSidSubAuthorityCount(ml->Label.Sid);
+            if (count && *count > 0) rid = *GetSidSubAuthority(ml->Label.Sid, *count - 1);
+        }
+    }
+    CloseHandle(tok);
+    return rid;
+}
+
 static RunResult runPm2(const std::vector<std::wstring>& args, int timeoutMs = 15000) {
     std::wstring ver = iniGet(L"ver.nodejs", L"");
     if (ver.empty()) return {};
     RunResult empty;
-    if (!dirExists(compBinDirVer(Comp::Nodejs, ver))) return empty;
+    std::wstring verDir = compBinDirVer(Comp::Nodejs, ver);
+    if (!dirExists(verDir)) return empty;
 
     // Circuit breaker: while the daemon is known-broken, do not touch pm2 at
     // all. Every failed pm2 command spawns another daemon, so retrying on a
     // broken install is what escalates a single failure into a storm.
-    if (pm2InCooldown()) return empty;
+    // Report the cooldown instead of an empty result: callers turn empty
+    // output into the misleading generic "pm2 resurrect 失败".
+    if (pm2InCooldown()) {
+        DWORD left = g_pm2DownUntil.load() - GetTickCount();
+        DWORD secs = left > 0 ? left / 1000 + 1 : 1;
+        empty.output = L"pm2 守护进程刚刚启动失败，处于 30 秒保护冷却期，请约 " +
+                       std::to_wstring(secs) + L" 秒后重试";
+        return empty;
+    }
 
     std::wstring pm2, argPrefix;
-    if (nodePm2Cmd(ver, pm2, argPrefix)) {
-        std::wstring cmdArgs = argPrefix;
-        for (auto& a : args) {
-            if (!cmdArgs.empty() && cmdArgs.back() != L' ') cmdArgs += L" ";
-            cmdArgs += a;
-        }
-        std::wstring wd = compBinDirVer(Comp::Nodejs, ver);
-        // prepend the portable node dir to PATH so `node` (used by pm2 daemon and
-        // forked apps) resolves to LNPP's bundled node, not a system-wide install
-        wchar_t pathBuf[32768];
-        DWORD n = GetEnvironmentVariableW(L"PATH", pathBuf, 32768);
-        std::wstring path = wd + L";" + (n > 0 ? std::wstring(pathBuf, n) : L"");
-        std::map<std::wstring, std::wstring> env = {{L"PATH", path}};
+    if (!nodePm2Cmd(ver, pm2, argPrefix)) {
+        empty.output = L"未找到可用的 pm2 命令：当前 Node.js 版本目录（" + verDir +
+                       L"）中没有 pm2.cmd，PATH 中也没有 pm2.cmd。"
+                       L"请把 pm2 安装到该版本目录，或复用其他版本目录中的 pm2 包与 pm2.cmd。";
+        return empty;
+    }
+    std::wstring cmdArgs = argPrefix;
+    for (auto& a : args) {
+        if (!cmdArgs.empty() && cmdArgs.back() != L' ') cmdArgs += L" ";
+        cmdArgs += a;
+    }
+    std::wstring wd = verDir;
+    // prepend the portable node dir to PATH so `node` (used by pm2 daemon and
+    // forked apps) resolves to LNPP's bundled node, not a system-wide install
+    wchar_t pathBuf[32768];
+    DWORD n = GetEnvironmentVariableW(L"PATH", pathBuf, 32768);
+    std::wstring path = wd + L";" + (n > 0 ? std::wstring(pathBuf, n) : L"");
+    std::map<std::wstring, std::wstring> env = {{L"PATH", path}};
 
-        // Only run a command when the daemon's RPC endpoint is reachable. A
-        // read-only command has nothing to report otherwise, and a write command
-        // must not be what spawns a daemon: that spawn races the socket and is
-        // the documented source of the rpc.sock EPERM failure.
-        if (!nodeDaemonRunning()) {
-            if (pm2CmdIsReadOnly(args)) return empty;
-            // Give an operator-requested start exactly one chance to bring the
-            // daemon up, then require the endpoint to actually answer.
-            runProcessCapture(pm2, argPrefix + L"ping", wd, 20000, env);
-            if (!waitForPm2Daemon(5000)) {
-                logMsg(L"pm2", L"守护进程无法启动，进入 30s 冷却: " + args[0]);
-                pm2MarkDown();
-                empty.output = L"pm2 守护进程不可用（\\\\.\\pipe\\rpc.sock 不存在）。"
+    // Only run a command when the daemon's RPC endpoint is reachable. A
+    // read-only command has nothing to report otherwise, and a write command
+    // must not be what spawns a daemon: that spawn races the socket and is
+    // the documented source of the rpc.sock EPERM failure.
+    if (!nodeDaemonRunning()) {
+        if (pm2CmdIsReadOnly(args)) return empty;
+        // Give an operator-requested start exactly one chance to bring the
+        // daemon up, then require the endpoint to actually answer.
+        runProcessCapture(pm2, argPrefix + L"ping", wd, 20000, env);
+        if (!waitForPm2Daemon(5000)) {
+            DWORD probeErr = pm2PipeProbe();
+            DWORD myRid = currentProcessIntegrityRid();
+            logMsg(L"pm2", L"守护进程无法启动，进入 30s 冷却: " + args[0] +
+                            L"（rpc.sock 探测错误 " + std::to_wstring(probeErr) +
+                            L"，当前进程完整性 RID=" + std::to_wstring(myRid) + L"）");
+            pm2MarkDown();
+            if (myRid > 0 && myRid < 0x2000 /* SECURITY_MANDATORY_MEDIUM_RID */) {
+                empty.output = L"pm2 守护进程不可用：当前管理器以低完整性级别运行（令牌完整性 RID=" +
+                               std::to_wstring(myRid) +
+                               L"），无法访问 \\\\.\\pipe\\rpc.sock 或 pm2 的用户目录。"
+                               L"这通常是因为管理器所在目录带有 Low Mandatory Level 完整性标签，"
+                               L"其中的 node.exe 会继承该标签并以低完整性运行；"
+                               L"请清除该目录的 Low 完整性标签后重新启动管理器。";
+            } else {
+                empty.output = L"pm2 守护进程不可用（\\\\.\\pipe\\rpc.sock 不存在或无法访问）。"
                                L"已暂停 30 秒内的后续调用以避免反复拉起守护进程，"
                                L"请稍后重试或在任务管理器结束残留的 pm2 守护进程。";
-                return empty;
             }
+            return empty;
         }
-
-        RunResult r = runProcessCapture(pm2, cmdArgs, wd, timeoutMs, env);
-
-        // A working command proves the daemon is healthy again: clear any
-        // cooldown so normal polling resumes immediately.
-        if (r.ok) g_pm2DownUntil.store(0);
-
-        // A handshake failure means the endpoint died under us. Do NOT retry:
-        // the retry is what doubled the spawn rate during the storm. Cool down
-        // and tell the caller what happened.
-        if (!r.ok && pm2DaemonHandshakeError(r.output)) {
-            logMsg(L"pm2", L"守护进程握手失败，进入 30s 冷却: " + args[0] + L" / " + r.output);
-            pm2MarkDown();
-            r.output = L"pm2 守护进程状态异常（连接 \\\\.\\pipe\\rpc.sock 失败）。"
-                       L"已在 30 秒内停止后续 pm2 调用，避免不断拉起新的守护进程；"
-                       L"请稍后重试。\r\n--- pm2 输出 ---\r\n" + r.output;
-        }
-        return r;
     }
-    return empty;
+
+    RunResult r = runProcessCapture(pm2, cmdArgs, wd, timeoutMs, env);
+
+    // A working command proves the daemon is healthy again: clear any
+    // cooldown so normal polling resumes immediately.
+    if (r.ok) g_pm2DownUntil.store(0);
+
+    // A handshake failure means the endpoint died under us. Do NOT retry:
+    // the retry is what doubled the spawn rate during the storm. Cool down
+    // and tell the caller what happened.
+    if (!r.ok && pm2DaemonHandshakeError(r.output)) {
+        logMsg(L"pm2", L"守护进程握手失败，进入 30s 冷却: " + args[0] + L" / " + r.output);
+        pm2MarkDown();
+        r.output = L"pm2 守护进程状态异常（连接 \\\\.\\pipe\\rpc.sock 失败）。"
+                   L"已在 30 秒内停止后续 pm2 调用，避免不断拉起新的守护进程；"
+                   L"请稍后重试。\r\n--- pm2 输出 ---\r\n" + r.output;
+    }
+    return r;
 }
 
 // ============================ Common lifecycle ============================

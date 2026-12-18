@@ -158,6 +158,7 @@ enum {
     WM_DL_PROGRESS = WM_APP + 9,  // downloader: bytes (wParam=done, lParam=total)
     WM_DL_DONE = WM_APP + 10,     // downloader: finished (wParam=ok, lParam=heap wchar_t* err)
     WM_UI_LOG = WM_APP + 11,      // worker thread -> UI: append log line (wParam=edit, lParam=heap wchar_t*)
+    WM_LNPP_SHOWMAIN = WM_APP + 13, // second instance asks the owner to show window + re-add tray icon
 };
 
 // ============================ Globals ============================
@@ -202,6 +203,9 @@ static std::atomic<bool> g_myUsersBusy{false};
 static bool g_trayAdded = false;
 static bool g_startHidden = false;
 static NOTIFYICONDATAW g_nid = {};
+// explorer 重启时会清空所有托盘图标并广播该消息（RegisterWindowMessageW 注册），
+// 收到后必须重建图标，否则常驻进程将永久失去托盘入口。
+static UINT s_taskbarCreated = 0;
 
 struct CompUI {
     HWND dot = nullptr, statusTxt = nullptr, verCombo = nullptr;
@@ -210,6 +214,10 @@ struct CompUI {
     std::vector<HWND> pageControls;   // controls belonging to this tab page
     std::atomic<bool> busy{false};
     std::wstring opName;
+    // 仅 UI 线程访问：上次真正填进 verCombo 的候选列表与当前版本快照。
+    // 用来判断轮询回调里下拉框到底要不要重建，避免把用户待切换的选择冲掉。
+    std::vector<std::wstring> verItems;
+    std::wstring verCurrent;
 };
 static CompUI g_ui[(int)Comp::Count];
 
@@ -341,12 +349,47 @@ static void refreshVersions(Comp c) {
         running = g_snapRunning[(int)c];
         installed = g_snapInstalled[(int)c];
     }
-    setCombo(ui.verCombo, versions, current);
+    // 状态轮询（每 2 秒）和 pm2 轮询（每 3 秒）都会走到这里。旧实现每次都
+    // CB_RESETCONTENT 再 CB_SETCURSEL(current)：用户在下拉框里选好目标版本、
+    // 还没来得及点「切换版本」，选中的项就被拉回当前版本；下拉列表还展开着时
+    // 更会被直接重置关掉。所以：
+    //   1) 候选列表没变就完全不碰下拉框，只刷新状态文字和按钮可用性；
+    //   2) 列表真的变了（装了/删了版本）才重建，并保留用户已选中的版本；
+    //   3) 列表展开期间不重建，推迟到下一轮轮询。
+    int oldIdx = (int)SendMessageW(ui.verCombo, CB_GETCURSEL, 0, 0);
+    std::wstring selected;
+    if (oldIdx >= 0 && oldIdx < (int)ui.verItems.size()) selected = ui.verItems[(size_t)oldIdx];
+    if (versions != ui.verItems) {
+        if (!SendMessageW(ui.verCombo, CB_GETDROPPEDSTATE, 0, 0)) {
+            std::wstring sel = current;
+            for (const auto& v : versions) {
+                if (!selected.empty() && v == selected) { sel = selected; break; }
+            }
+            setCombo(ui.verCombo, versions, sel);
+            ui.verItems = versions;
+            ui.verCurrent = current;
+        }
+    } else if (current != ui.verCurrent) {
+        // 当前版本变了（某项操作成功落盘后）：只有用户没有待切换选择、
+        // 选中项仍停在旧的当前版本时才跟随，不能覆盖用户刚选的版本。
+        if (selected == ui.verCurrent) {
+            for (size_t i = 0; i < ui.verItems.size(); ++i) {
+                if (ui.verItems[i] == current) {
+                    SendMessageW(ui.verCombo, CB_SETCURSEL, (WPARAM)i, 0);
+                    break;
+                }
+            }
+        }
+        ui.verCurrent = current;
+    }
     setStatus(c, running, installed);
-    EnableWindow(ui.verCombo, installed);
-    EnableWindow(ui.btnSwitch, installed);
-    EnableWindow(ui.btnStart, installed);
-    EnableWindow(ui.btnStop, installed);
+    // 操作进行中（beginOp 刚把按钮/下拉框禁用）时轮询也会走到这里，不能把
+    // 它们重新启用，否则 busy 期间用户还能再点一次。
+    bool busy = ui.busy.load();
+    EnableWindow(ui.verCombo, installed && !busy);
+    EnableWindow(ui.btnSwitch, installed && !busy);
+    EnableWindow(ui.btnStart, installed && !busy);
+    EnableWindow(ui.btnStop, installed && !busy);
 }
 
 // ============================ Worker helpers ============================
@@ -1004,6 +1047,15 @@ static void trayAdd() {
     g_nid.uCallbackMessage = WM_TRAYICON;
     g_nid.hIcon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP),
                                     IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+    if (!g_nid.hIcon) {
+        // 16x16 缩放加载失败时的兜底：直接取 exe 内嵌图标，保证托盘图标不丢。
+        // app.ico 目前只有 32/48/64 三种尺寸，正常走上面的分支，这里只防资源损坏。
+        g_nid.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP));
+    }
+    if (!g_nid.hIcon) {
+        logMsg(L"tray", L"托盘图标加载失败，跳过托盘注册");
+        return;
+    }
     wcscpy_s(g_nid.szTip, L"LNPP 组件管理器");
     BOOL ok = Shell_NotifyIconW(NIM_ADD, &g_nid);
     if (!ok) {
@@ -2692,6 +2744,20 @@ static Comp compFromControl(HWND ctl) {
 }
 
 static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    // explorer 重启会清空托盘区：重建图标。注册消息 id 是运行时分配的，
+    // 不能写进 switch 的 case，在这里先行判断。
+    if (s_taskbarCreated && msg == s_taskbarCreated) {
+        g_trayAdded = false;   // 图标已随旧 explorer 一起消失，必须重新 NIM_ADD
+        trayAdd();
+        logMsg(L"tray", L"检测到任务栏重建，已重新注册托盘图标");
+        return 0;
+    }
+    // 第二个实例要求露面：由属主进程自己 ShowWindow + 重建图标
+    //（跨进程直接 ShowWindow 换不回托盘图标）。
+    if (msg == WM_LNPP_SHOWMAIN) {
+        trayShowMain();
+        return 0;
+    }
     switch (msg) {
         case WM_CREATE: {
             // Must be the first statement: autoStartComponents() below spawns
@@ -3240,8 +3306,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     } else if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(L"LNPPManager", nullptr);
         if (existing) {
-            ShowWindow(existing, SW_SHOW);
-            SetForegroundWindow(existing);
+            // 让属主进程自己露面并重建托盘图标：跨进程 ShowWindow 换不回图标，
+            // 且 explorer 重启丢图标后，双击 exe 是用户最自然的“找回”动作。
+            PostMessageW(existing, WM_LNPP_SHOWMAIN, 0, 0);
         }
         CloseHandle(hSingle);
         return 0;
@@ -3260,6 +3327,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     // seed the download list from the etc\ template, and move per-site vhost
     // files out of etc\ (templates only) into data\.
     prepareRuntimeLayout();
+
+    // 注册 explorer 重启广播（MainProc 收到后重建托盘图标）。
+    // 必须在建窗口之前拿到 id，但 RegisterWindowMessage 本身随时可调。
+    s_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
     INITCOMMONCONTROLSEX icc = {0};
     icc.dwSize = sizeof(icc);
