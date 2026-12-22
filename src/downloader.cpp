@@ -3,6 +3,7 @@
 #include "proc.h"
 #include <winhttp.h>
 #include <shellapi.h>
+#include <cwctype>
 
 // ============================ conf parsing ============================
 
@@ -182,34 +183,138 @@ bool pkgsNeedSetup() {
 
 // ============================ fs helpers ============================
 
-// SHFileOperation wants a double-null-terminated path list.
-static std::wstring shPath(const std::wstring& p) {
-    std::wstring s = p;
-    while (!s.empty() && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
-    s.push_back(L'\0');
-    s.push_back(L'\0');
-    return s;
+static std::wstring trimTrailingSlashes(std::wstring p) {
+    while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+    return p;
 }
 
-static bool shCopyDir(const std::wstring& from, const std::wstring& to) {
-    SHFILEOPSTRUCTW op = {0};
-    op.hwnd = nullptr;
-    op.wFunc = FO_COPY;
-    std::wstring f = shPath(from), t = shPath(to);
-    op.pFrom = f.c_str();
-    op.pTo = t.c_str();
-    op.fFlags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR;
-    return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+// Use extended-length paths for our own traversal/copy/delete helpers. A
+// package is installed under the user's chosen LNPP root, so the final path can
+// exceed MAX_PATH even when the archive was extracted successfully. The shell
+// copy API used here previously had no per-file error reporting; an incomplete
+// PostgreSQL tree could therefore be reported as a successful install.
+static std::wstring extendedPath(const std::wstring& path) {
+    if (path.rfind(L"\\\\?\\", 0) == 0) return path;
+    std::wstring p = path;
+    for (auto& ch : p) if (ch == L'/') ch = L'\\';
+    if (p.rfind(L"\\\\", 0) == 0) return L"\\\\?\\UNC\\" + p.substr(2);
+    bool absolute = p.size() >= 3 && iswalpha(p[0]) && p[1] == L':' && p[2] == L'\\';
+    return absolute ? L"\\\\?\\" + p : p;
 }
 
-static bool shDeleteTree(const std::wstring& path) {
-    if (!dirExists(path)) return true;
-    SHFILEOPSTRUCTW op = {0};
-    op.wFunc = FO_DELETE;
-    std::wstring f = shPath(path);
-    op.pFrom = f.c_str();
-    op.fFlags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
-    return SHFileOperationW(&op) == 0;
+static void setTreeError(std::wstring* detail, const wchar_t* action,
+                         const std::wstring& path, DWORD code) {
+    if (!detail) return;
+    *detail = std::wstring(action) + L"（Win32 " + std::to_wstring(code) + L"）: " + path;
+}
+
+// Recursively copy one directory tree, checking every single file. Unlike
+// SHFileOperationW this has no hidden UI/reporting state and fails loudly on
+// the first file, directory, link or enumeration error.
+static bool copyTree(const std::wstring& from, const std::wstring& to,
+                     std::wstring* detail = nullptr) {
+    std::wstring src = extendedPath(trimTrailingSlashes(from));
+    std::wstring dst = extendedPath(trimTrailingSlashes(to));
+    DWORD attr = GetFileAttributesW(src.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        setTreeError(detail, L"读取源目录失败", from, GetLastError());
+        return false;
+    }
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        setTreeError(detail, L"源路径不是目录", from, ERROR_DIRECTORY);
+        return false;
+    }
+    if (!CreateDirectoryW(dst.c_str(), nullptr)) {
+        setTreeError(detail, L"创建目标目录失败", to, GetLastError());
+        return false;
+    }
+
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((src + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND) return true;   // empty directory
+        setTreeError(detail, L"枚举源目录失败", from, e);
+        return false;
+    }
+    bool ok = true;
+    for (;;) {
+        if (wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0) {
+            std::wstring s = src + L"\\" + fd.cFileName;
+            std::wstring d = dst + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                // Never follow junctions/symlinks out of the package (or into a
+                // destination directory the package does not own).
+                setTreeError(detail, L"源目录含有不支持的链接", s, ERROR_CANT_ACCESS_FILE);
+                ok = false;
+                break;
+            }
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (!copyTree(s, d, detail)) { ok = false; break; }
+            } else if (!CopyFileW(s.c_str(), d.c_str(), TRUE)) {
+                setTreeError(detail, L"复制文件失败", s, GetLastError());
+                ok = false;
+                break;
+            }
+        }
+        if (!FindNextFileW(h, &fd)) {
+            DWORD e = GetLastError();
+            if (e != ERROR_NO_MORE_FILES) {
+                setTreeError(detail, L"枚举源目录失败", from, e);
+                ok = false;
+            }
+            break;
+        }
+    }
+    FindClose(h);
+    return ok;
+}
+
+static bool removeTree(const std::wstring& path) {
+    std::wstring p = extendedPath(trimTrailingSlashes(path));
+    DWORD attr = GetFileAttributesW(p.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+    }
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+        return DeleteFileW(p.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND;
+    }
+
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((p + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        bool ok = true;
+        for (;;) {
+            if (wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0) {
+                std::wstring child = p + L"\\" + fd.cFileName;
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                    (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    // File or directory link: remove only the link itself.
+                    SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
+                    BOOL gone = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+                                (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                                    ? RemoveDirectoryW(child.c_str())
+                                    : DeleteFileW(child.c_str());
+                    if (!gone) { ok = false; break; }
+                } else if (!removeTree(child)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!FindNextFileW(h, &fd)) {
+                if (GetLastError() != ERROR_NO_MORE_FILES) ok = false;
+                break;
+            }
+        }
+        FindClose(h);
+        if (!ok) return false;
+    } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+        return false;
+    }
+    SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+    return RemoveDirectoryW(p.c_str()) != 0;
 }
 
 // One working directory per install run. The old fixed %TEMP%\lnpp_dl was
@@ -426,14 +531,22 @@ bool pkgsInstall(const PkgItem& item,
         err = L"无法识别的包名: " + item.name;
         return false;
     }
+    Comp c = comp == L"nginx" ? Comp::Nginx :
+             comp == L"nodejs" ? Comp::Nodejs :
+             comp == L"postgresql" ? Comp::Postgresql :
+             comp == L"php" ? Comp::Php :
+             comp == L"mysql" ? Comp::Mysql : Comp::Redis;
     std::wstring target = joinPath(binCompDir(comp), ver);
-    if (dirExists(target)) {
+    // A directory carrying only pg_ctl.exe (or another component's exe) is not
+    // a complete installation. Keep that rule separate from "directory exists"
+    // so an incomplete leftover cannot look installed and block a repair.
+    if (dirExists(target) && compVersionUsable(c, ver)) {
         err = L"版本已存在，不覆盖: " + target;
         return false;
     }
 
     std::wstring root = tempWorkRoot();
-    shDeleteTree(root);
+    removeTree(root);
     if (!makeDirs(root)) { err = L"无法创建临时目录: " + root; return false; }
     std::wstring zipFile = joinPath(root, item.name + L".zip");
     std::wstring extractDir = joinPath(root, L"extract");
@@ -446,10 +559,10 @@ bool pkgsInstall(const PkgItem& item,
     if (!pkgsDownload(item.url, zipFile,
                       [&](DWORD d, DWORD t) { progressSafe(L"下载中", d, t); },
                       cancel, err)) {
-        shDeleteTree(root);   // never leave a partial download behind
+        removeTree(root);   // never leave a partial download behind
         return false;
     }
-    if (cancel && cancel->load()) { err = L"已取消"; shDeleteTree(root); return false; }
+    if (cancel && cancel->load()) { err = L"已取消"; removeTree(root); return false; }
 
     // Integrity check: when the conf carries a sha256 digest, verify the
     // downloaded bytes before extracting anything. A mismatch means the file
@@ -459,19 +572,19 @@ bool pkgsInstall(const PkgItem& item,
         std::wstring hex = fileSha256(zipFile);
         if (hex.empty()) {
             err = L"无法计算下载文件的 SHA256（certutil 不可用？）";
-            shDeleteTree(root);
+            removeTree(root);
             return false;
         }
         if (lowerStr(item.sha256) != hex) {
             err = L"SHA256 校验失败：期望 " + item.sha256 + L"，实际 " + hex;
-            shDeleteTree(root);
+            removeTree(root);
             return false;
         }
     }
 
     progressSafe(L"解压中", 0, 0);
     if (!pkgsExtractZip(zipFile, extractDir, err)) {
-        shDeleteTree(root);
+        removeTree(root);
         return false;
     }
 
@@ -484,27 +597,54 @@ bool pkgsInstall(const PkgItem& item,
         if (subs.size() == 1 && files.empty()) srcDir = joinPath(extractDir, subs[0]);
     }
 
+    // Reject an incomplete extraction before touching the installed tree.
+    // This is the guard that was missing when PostgreSQL was registered with
+    // only pg_ctl.exe and failed later inside initdb with a missing bki file.
+    std::wstring missing;
+    if (!compFilesUsable(c, srcDir, &missing)) {
+        err = L"解压结果不完整，缺少组件核心文件: " + missing +
+              L"（压缩包可能不完整或解压被中断）";
+        removeTree(root);
+        return false;
+    }
+
     progressSafe(L"安装中", 0, 0);
-    makeDirs(binCompDir(comp));
-    if (!shCopyDir(srcDir, target)) {
-        err = L"复制到 " + target + L" 失败";
-        shDeleteTree(root);
+    if (!makeDirs(binCompDir(comp))) {
+        err = L"无法创建组件目录: " + binCompDir(comp);
+        removeTree(root);
+        return false;
+    }
+    if (dirExists(target)) {
+        // Download and extraction succeeded; now replace an incomplete old
+        // installation (for example one created by the old weak validator).
+        if (compVersionUsable(c, ver)) {
+            err = L"版本已存在，不覆盖: " + target;
+            removeTree(root);
+            return false;
+        }
+        logMsg(L"pkg", L"移除不完整的旧安装: " + target);
+        if (!removeTree(target)) {
+            err = L"无法移除不完整的旧安装目录: " + target;
+            removeTree(root);
+            return false;
+        }
+    }
+    std::wstring copyErr;
+    if (!copyTree(srcDir, target, &copyErr)) {
+        err = L"复制到 " + target + L" 失败: " + copyErr;
+        removeTree(target);
+        removeTree(root);
         return false;
     }
 
-    Comp c = comp == L"nginx" ? Comp::Nginx :
-             comp == L"nodejs" ? Comp::Nodejs :
-             comp == L"postgresql" ? Comp::Postgresql :
-             comp == L"php" ? Comp::Php :
-             comp == L"mysql" ? Comp::Mysql : Comp::Redis;
-    if (!compVersionUsable(c, ver)) {
-        err = L"安装完成但缺少组件核心文件: " + target;
-        shDeleteTree(target);
-        shDeleteTree(root);
+    if (!compFilesUsable(c, target, &missing)) {
+        err = L"安装完成但缺少组件核心文件: " + missing;
+        removeTree(target);
+        removeTree(root);
         return false;
     }
 
-    shDeleteTree(root);
+    removeTree(root);
     progressSafe(L"完成", 0, 0);
     return true;
 }

@@ -154,9 +154,6 @@ enum {
     WM_REAL_EXIT = WM_APP + 6,    // all components stopped -> destroy window / quit
     WM_PG_USERS = WM_APP + 7,     // pg user list loaded -> fill the user combo
     WM_MY_USERS = WM_APP + 12,    // mysql user list loaded -> fill the user combo
-    WM_DL_STAGE = WM_APP + 8,     // downloader: stage changed (lParam = heap wchar_t*)
-    WM_DL_PROGRESS = WM_APP + 9,  // downloader: bytes (wParam=done, lParam=total)
-    WM_DL_DONE = WM_APP + 10,     // downloader: finished (wParam=ok, lParam=heap wchar_t* err)
     WM_UI_LOG = WM_APP + 11,      // worker thread -> UI: append log line (wParam=edit, lParam=heap wchar_t*)
     WM_LNPP_SHOWMAIN = WM_APP + 13, // second instance asks the owner to show window + re-add tray icon
 };
@@ -2479,106 +2476,469 @@ static void showPhpExtDialog(HWND owner, const std::wstring& ver) {
 
 // ============================ Downloader dialog ============================
 
+// The download list is a normal report-mode ListView. The last two columns are
+// painted by us in NM_CUSTOMDRAW: a per-row action button and a per-row
+// progress bar. A row owns its worker state, so several rows can download and
+// install concurrently without stepping on each other's progress.
+enum {
+    DL_COL_COMPONENT = 0,
+    DL_COL_ENTRY = 1,
+    DL_COL_STATUS = 2,
+    DL_COL_ACTION = 3,
+    DL_COL_PROGRESS = 4,
+};
+
+enum class DlPhase : int {
+    Idle = 0,
+    Downloading,
+    Verifying,
+    Extracting,
+    Installing,
+    Done,
+    Failed,
+    Canceled,
+};
+
+struct DlRow {
+    PkgItem item;
+    Comp comp = Comp::Redis;
+    // UI thread only: reflects the installed tree as last confirmed by the UI.
+    bool installed = false;
+    // Worker -> UI. Each field is independent because a paint or timer tick can
+    // observe the worker between two atomic stores.
+    std::atomic<int> phase{(int)DlPhase::Idle};
+    std::atomic<DWORD> done{0};
+    std::atomic<DWORD> total{0};
+    std::atomic<bool> cancel{false};
+    std::mutex textMtx;
+    std::wstring error;
+    // UI thread only.
+    int seenPhase = (int)DlPhase::Idle;
+    ULONGLONG startedTick = 0;
+};
+
 struct DlState {
-    HWND list = nullptr, btnGo = nullptr, btnCancel = nullptr, btnClose = nullptr;
-    HWND progress = nullptr, statusTxt = nullptr;
-    std::vector<PkgItem> items;
-    std::atomic<bool> busy{false};
-    // shared_ptr so the download thread outlives the dialog: if the window is
-    // destroyed mid-download (app quit), the worker still owns a live cancel
-    // flag instead of dereferencing a freed DlState.
-    std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
-    std::wstring stage;
-    std::wstring curName;
+    HWND list = nullptr, btnClose = nullptr, statusTxt = nullptr;
+    std::vector<std::shared_ptr<DlRow>> rows;
+    std::wstring notice;
+    std::wstring lastSummary;
 };
 
 // dl control ids (local range)
-enum { IDC_DL_LIST = 960, IDC_DL_GO = 961, IDC_DL_CANCEL = 962, IDC_DL_CLOSE = 963 };
+enum { IDC_DL_LIST = 960, IDC_DL_CLOSE = 963 };
+enum { DL_TIMER_REFRESH = 1 };
+
+static bool dlIsActive(int phase) {
+    return phase >= (int)DlPhase::Downloading && phase <= (int)DlPhase::Installing;
+}
+
+static Comp dlCompFromName(const std::wstring& name) {
+    return name == L"nginx" ? Comp::Nginx :
+           name == L"nodejs" ? Comp::Nodejs :
+           name == L"postgresql" ? Comp::Postgresql :
+           name == L"php" ? Comp::Php :
+           name == L"mysql" ? Comp::Mysql : Comp::Redis;
+}
+
+static DlPhase dlStageToPhase(const std::wstring& stage) {
+    if (stage == L"下载中") return DlPhase::Downloading;
+    if (stage == L"校验中") return DlPhase::Verifying;
+    if (stage == L"解压中") return DlPhase::Extracting;
+    if (stage == L"安装中") return DlPhase::Installing;
+    if (stage == L"完成") return DlPhase::Done;
+    return DlPhase::Installing;
+}
+
+static std::wstring dlStatusText(const std::shared_ptr<DlRow>& row, int phase) {
+    switch ((DlPhase)phase) {
+        case DlPhase::Idle: return row->installed ? L"已安装" : L"未安装";
+        case DlPhase::Downloading: return L"下载中";
+        case DlPhase::Verifying: return L"校验中";
+        case DlPhase::Extracting: return L"解压中";
+        case DlPhase::Installing: return L"安装中";
+        case DlPhase::Done: return L"安装完成";
+        case DlPhase::Failed: return L"失败";
+        case DlPhase::Canceled: return L"已取消";
+    }
+    return L"";
+}
+
+static std::wstring dlActionText(const std::shared_ptr<DlRow>& row, int phase) {
+    if (phase == (int)DlPhase::Done || (phase == (int)DlPhase::Idle && row->installed))
+        return L"已安装";
+    if (dlIsActive(phase))
+        return row->cancel.load() ? L"取消中" : L"取消";
+    if (phase == (int)DlPhase::Failed || phase == (int)DlPhase::Canceled)
+        return L"重试";
+    return L"下载";
+}
+
+static void dlUpdateRowLabel(DlState& st, size_t rowIndex, int phase) {
+    if (rowIndex >= st.rows.size()) return;
+    const std::shared_ptr<DlRow>& row = st.rows[rowIndex];
+    std::wstring status = dlStatusText(row, phase);
+    std::wstring action = dlActionText(row, phase);
+    ListView_SetItemText(st.list, (int)rowIndex, DL_COL_STATUS, (LPWSTR)status.c_str());
+    ListView_SetItemText(st.list, (int)rowIndex, DL_COL_ACTION, (LPWSTR)action.c_str());
+}
 
 static void dlPopulate(DlState& st) {
     ListView_DeleteAllItems(st.list);
-    st.items.clear();
+    st.rows.clear();
     std::wstring err;
     auto secs = pkgsParseConf(err);
     if (secs.empty()) { SetWindowTextW(st.statusTxt, err.c_str()); return; }
     for (auto& s : secs) {
-        for (auto& it : s.items) st.items.push_back(it);
+        for (auto& it : s.items) {
+            auto row = std::make_shared<DlRow>();
+            row->item = it;
+            row->comp = dlCompFromName(it.comp);
+            row->installed = compVersionUsable(row->comp, it.ver);
+            st.rows.push_back(row);
+        }
     }
-    for (size_t i = 0; i < st.items.size(); ++i) {
-        auto& it = st.items[i];
+    for (size_t i = 0; i < st.rows.size(); ++i) {
+        auto& row = st.rows[i];
+        auto& it = row->item;
         LVITEMW vi = {0};
         vi.mask = LVIF_TEXT;
         vi.iItem = (int)i;
         vi.pszText = (LPWSTR)it.comp.c_str();
         ListView_InsertItem(st.list, &vi);
-        ListView_SetItemText(st.list, (int)i, 1, (LPWSTR)it.name.c_str());
-        Comp c = it.comp == L"nginx" ? Comp::Nginx :
-                 it.comp == L"nodejs" ? Comp::Nodejs :
-                 it.comp == L"postgresql" ? Comp::Postgresql :
-                 it.comp == L"php" ? Comp::Php :
-                 it.comp == L"mysql" ? Comp::Mysql : Comp::Redis;
-        std::wstring status = compVersionUsable(c, it.ver) ? L"已安装" : L"未安装";
-        ListView_SetItemText(st.list, (int)i, 2, (LPWSTR)status.c_str());
+        ListView_SetItemText(st.list, (int)i, DL_COL_ENTRY, (LPWSTR)it.name.c_str());
+        dlUpdateRowLabel(st, i, (int)DlPhase::Idle);
     }
 }
 
 static DlState* dlState(HWND hwnd) { return (DlState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA); }
 
-static void dlStart(HWND hwnd) {
+static void dlRefreshSummary(DlState& st) {
+    int active = 0, installed = 0, failed = 0, canceled = 0;
+    for (const auto& row : st.rows) {
+        int phase = row->phase.load();
+        if (dlIsActive(phase)) ++active;
+        else if (phase == (int)DlPhase::Failed) ++failed;
+        else if (phase == (int)DlPhase::Canceled) ++canceled;
+        if (row->installed || phase == (int)DlPhase::Done) ++installed;
+    }
+    std::wstring text;
+    if (active > 0) {
+        text = L"正在下载/安装 " + std::to_wstring(active) +
+               L" 个组件（可同时下载多个；关闭窗口会取消进行中的任务）";
+    } else {
+        text = L"共 " + std::to_wstring(st.rows.size()) + L" 个条目，已安装 " +
+               std::to_wstring(installed) + L" 个";
+        if (failed > 0) text += L"，失败 " + std::to_wstring(failed) + L" 个";
+        if (canceled > 0) text += L"，已取消 " + std::to_wstring(canceled) + L" 个";
+    }
+    if (!st.notice.empty()) text += L"  |  " + st.notice;
+    if (text != st.lastSummary) {
+        st.lastSummary = text;
+        SetWindowTextW(st.statusTxt, text.c_str());
+    }
+}
+
+static void dlActivate(HWND hwnd, size_t rowIndex) {
     DlState* st = dlState(hwnd);
-    if (!st || st->busy.load()) return;
-    int sel = ListView_GetNextItem(st->list, -1, LVNI_SELECTED);
-    if (sel < 0) { SetWindowTextW(st->statusTxt, L"请先选择要下载的组件"); return; }
-    if (sel >= (int)st->items.size()) { SetWindowTextW(st->statusTxt, L"列表与数据不同步，请刷新后重试"); return; }
-    PkgItem item = st->items[sel];
-    std::wstring target = joinPath(binCompDir(item.comp), item.ver);
-    if (dirExists(target)) { SetWindowTextW(st->statusTxt, L"该版本已安装"); return; }
-    st->busy = true;
-    st->cancel = std::make_shared<std::atomic<bool>>(false);
-    st->curName = item.name;
-    EnableWindow(st->btnGo, FALSE);
-    EnableWindow(st->btnClose, FALSE);
-    EnableWindow(st->btnCancel, TRUE);
-    PkgItem copy = item;
-    std::shared_ptr<std::atomic<bool>> cancelSp = st->cancel;
-    std::thread([hwnd, copy, cancelSp]() {
-        std::wstring err;
-        // pkgsInstall reports progress once per received chunk — tens of
-        // thousands of calls for a ~300 MB PostgreSQL zip. Posting two messages
-        // and re-setting the status text per chunk floods the UI queue, so the
-        // stage string is only allocated when the stage actually changes and
-        // the progress line is throttled to a whole percent / 200 ms.
-        struct ProgressState {
-            std::wstring stage;
-            int pct = -1;
-            DWORD tick = 0;
-            bool first = true;
-        };
-        auto pst = std::make_shared<ProgressState>();
-        auto prog = [hwnd, pst](const std::wstring& stage, DWORD done, DWORD total) {
-            int pct = total > 0 ? (int)((__int64)done * 100 / total) : -1;
-            DWORD now = GetTickCount();
-            bool stageChanged = (stage != pst->stage);
-            if (!stageChanged && !pst->first) {
-                if (pct >= 0 && pct == pst->pct) return;        // same percent
-                if (now - pst->tick < 200) return;              // too soon
+    if (!st || rowIndex >= st->rows.size()) return;
+    std::shared_ptr<DlRow> row = st->rows[rowIndex];
+    int phase = row->phase.load();
+
+    if (dlIsActive(phase)) {
+        if (row->cancel.load()) return;
+        // A double-click sends NM_CLICK/NM_DBLCLK (and sometimes a trailing
+        // NM_CLICK). Never let the second half of an eager double-click turn
+        // the freshly started job's "取消" button into an accidental cancel.
+        ULONGLONG guard = GetDoubleClickTime();
+        if (guard < 400) guard = 400;
+        if (GetTickCount64() - row->startedTick < guard) return;
+        row->cancel.store(true);
+        st->notice = L"正在取消: " + row->item.name;
+        dlRefreshSummary(*st);
+        InvalidateRect(st->list, nullptr, FALSE);
+        return;
+    }
+
+    if (row->installed || phase == (int)DlPhase::Done) return;
+    if (compVersionUsable(row->comp, row->item.ver)) {
+        row->installed = true;
+        row->phase.store((int)DlPhase::Idle);
+        row->seenPhase = (int)DlPhase::Idle;
+        dlUpdateRowLabel(*st, rowIndex, (int)DlPhase::Idle);
+        st->notice = L"该版本已安装: " + row->item.name;
+        dlRefreshSummary(*st);
+        InvalidateRect(st->list, nullptr, FALSE);
+        return;
+    }
+    // Two rows can describe the same component/version. One worker per target
+    // keeps the two jobs from deleting or replacing each other's output tree.
+    for (size_t j = 0; j < st->rows.size(); ++j) {
+        if (j == rowIndex) continue;
+        const std::shared_ptr<DlRow>& other = st->rows[j];
+        if (dlIsActive(other->phase.load()) && other->comp == row->comp &&
+            other->item.ver == row->item.ver) {
+            st->notice = L"该版本正在下载: " + row->item.name;
+            dlRefreshSummary(*st);
+            return;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(row->textMtx);
+        row->error.clear();
+    }
+    row->cancel.store(false);
+    row->done.store(0);
+    row->total.store(0);
+    row->phase.store((int)DlPhase::Downloading);
+    row->startedTick = GetTickCount64();
+    st->notice = L"开始下载: " + row->item.name;
+
+    try {
+        std::thread([row]() {
+            auto prog = [row](const std::wstring& stage, DWORD done, DWORD total) {
+                // Only atomics here: pkgsDownload calls us for every received
+                // chunk. Painting/timer code reads this row's own snapshot.
+                row->total.store(total);
+                row->done.store(done);
+                row->phase.store((int)dlStageToPhase(stage));
+            };
+            std::wstring err;
+            bool ok = pkgsInstall(row->item, prog, &row->cancel, err);
+            if (ok) {
+                row->phase.store((int)DlPhase::Done);
+                return;
             }
-            pst->stage = stage;
-            pst->pct = pct;
-            pst->tick = now;
-            pst->first = false;
-            if (!IsWindow(hwnd)) return;   // dialog gone: drop the update
-            if (stageChanged) {
-                wchar_t* s = _wcsdup(stage.c_str());
-                if (!PostMessageW(hwnd, WM_DL_STAGE, 0, (LPARAM)s)) free(s);
+            if (row->cancel.load() || err == L"已取消") {
+                row->phase.store((int)DlPhase::Canceled);
+                return;
             }
-            PostMessageW(hwnd, WM_DL_PROGRESS, (WPARAM)done, (LPARAM)total);
-        };
-        bool ok = pkgsInstall(copy, prog, cancelSp.get(), err);
-        if (!IsWindow(hwnd)) return;   // dialog gone: nothing to report
-        wchar_t* e = _wcsdup(err.c_str());
-        if (!PostMessageW(hwnd, WM_DL_DONE, ok ? 1 : 0, (LPARAM)e)) free(e);
-    }).detach();
+            {
+                std::lock_guard<std::mutex> lk(row->textMtx);
+                row->error = err.empty() ? L"未知错误" : err;
+            }
+            row->phase.store((int)DlPhase::Failed);
+        }).detach();
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lk(row->textMtx);
+            row->error = L"无法创建下载线程";
+        }
+        row->phase.store((int)DlPhase::Failed);
+    }
+    dlRefreshSummary(*st);
+    InvalidateRect(st->list, nullptr, FALSE);
+}
+
+static void dlPoll(HWND hwnd) {
+    DlState* st = dlState(hwnd);
+    if (!st) return;
+    bool repaint = false, anyFinished = false;
+    for (size_t i = 0; i < st->rows.size(); ++i) {
+        const std::shared_ptr<DlRow>& row = st->rows[i];
+        int phase = row->phase.load();
+        if (phase != row->seenPhase) {
+            row->seenPhase = phase;
+            dlUpdateRowLabel(*st, i, phase);
+            repaint = true;
+            if (phase == (int)DlPhase::Done) {
+                row->installed = true;
+                st->notice = L"安装完成: " + row->item.name;
+                ovLogAppend(L"组件下载安装完成: " + row->item.name);
+                anyFinished = true;
+            } else if (phase == (int)DlPhase::Failed) {
+                std::wstring err;
+                {
+                    std::lock_guard<std::mutex> lk(row->textMtx);
+                    err = row->error;
+                }
+                if (err.empty()) err = L"未知错误";
+                st->notice = L"失败: " + row->item.name + L" — " + err;
+                ovLogAppend(L"组件下载失败: " + row->item.name + L" (" + err + L")");
+                anyFinished = true;
+            } else if (phase == (int)DlPhase::Canceled) {
+                st->notice = L"已取消: " + row->item.name;
+                ovLogAppend(L"组件下载已取消: " + row->item.name);
+            }
+        }
+        if (dlIsActive(phase)) repaint = true;
+    }
+    if (repaint) InvalidateRect(st->list, nullptr, FALSE);
+    dlRefreshSummary(*st);
+    if (anyFinished) {
+        refreshOverview();
+        kickStatusPoll();
+        kickPm2Poll();
+    }
+}
+
+static void dlLayout(DlState& st, int w, int h) {
+    const int margin = 16, gap = 12, btnH = 30, btnW = 106;
+    int listW = (std::max)(200, w - margin * 2);
+    int listH = (std::max)(100, h - 86);
+    int footerY = (std::max)(12 + listH + gap, h - 56);
+    if (st.list) MoveWindow(st.list, margin, 12, listW, listH, TRUE);
+    if (st.btnClose) MoveWindow(st.btnClose, w - margin - btnW, footerY, btnW, btnH, TRUE);
+    if (st.statusTxt) {
+        int statusW = (std::max)(100, w - margin * 3 - btnW);
+        MoveWindow(st.statusTxt, margin, footerY + 4, statusW, 22, TRUE);
+    }
+}
+
+static void dlDrawButton(HDC hdc, const RECT& cell, const std::wstring& label, int kind) {
+    RECT r = cell;
+    InflateRect(&r, -8, -3);
+    if (r.right - r.left < 12 || r.bottom - r.top < 8) return;
+    COLORREF fill, border, text;
+    if (kind == 0) {             // installed / disabled
+        fill = RGB(232, 235, 239); border = RGB(190, 197, 206); text = RGB(112, 120, 130);
+    } else if (kind == 2) {      // cancel
+        fill = RGB(196, 43, 28); border = RGB(150, 28, 18); text = RGB(255, 255, 255);
+    } else {                     // download / retry
+        fill = RGB(0, 110, 205); border = RGB(0, 82, 160); text = RGB(255, 255, 255);
+    }
+    HBRUSH fillBrush = CreateSolidBrush(fill);
+    if (fillBrush) { FillRect(hdc, &r, fillBrush); DeleteObject(fillBrush); }
+    HBRUSH borderBrush = CreateSolidBrush(border);
+    if (borderBrush) { FrameRect(hdc, &r, borderBrush); DeleteObject(borderBrush); }
+    HFONT oldFont = (HFONT)SelectObject(hdc, g_font);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, text);
+    DrawTextW(hdc, label.c_str(), -1, &r,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    if (oldFont) SelectObject(hdc, oldFont);
+}
+
+static void dlDrawProgress(HDC hdc, const RECT& cell, const std::shared_ptr<DlRow>& row,
+                           bool selected) {
+    int phase = row->phase.load();
+    DWORD done = row->done.load(), total = row->total.load();
+    bool installed = phase == (int)DlPhase::Done ||
+                     (phase == (int)DlPhase::Idle && row->installed);
+    bool indeterminate = false;
+    bool showFill = false;
+    int pct = 0;
+    std::wstring label;
+    COLORREF fillColor = RGB(0, 120, 215);
+    COLORREF textColor = selected ? RGB(255, 255, 255) : RGB(35, 45, 58);
+
+    if (installed) {
+        label = L"100%"; pct = 100; showFill = true;
+        fillColor = RGB(40, 167, 69);
+        if (!selected) textColor = RGB(24, 116, 56);
+    } else if (phase == (int)DlPhase::Idle) {
+        label = L"—";
+        if (!selected) textColor = RGB(125, 134, 145);
+    } else if (dlIsActive(phase)) {
+        fillColor = phase == (int)DlPhase::Verifying ? RGB(111, 66, 193) :
+                    phase == (int)DlPhase::Extracting ? RGB(230, 126, 34) :
+                    phase == (int)DlPhase::Installing ? RGB(0, 150, 136) : RGB(0, 120, 215);
+        if (total > 0) {
+            unsigned long long p = (unsigned long long)done * 100ull / total;
+            if (p > 100) p = 100;
+            pct = (int)p;
+            label = std::to_wstring(pct) + L"%";
+            showFill = pct > 0;
+        } else {
+            label = L"处理中";
+            indeterminate = true;
+        }
+    } else if (phase == (int)DlPhase::Failed) {
+        label = L"失败"; pct = 100; showFill = true;
+        fillColor = RGB(207, 34, 46);
+        if (!selected) textColor = RGB(180, 30, 40);
+    } else if (phase == (int)DlPhase::Canceled) {
+        label = L"已取消";
+        if (total > 0 && done > 0) {
+            unsigned long long p = (unsigned long long)done * 100ull / total;
+            if (p > 100) p = 100;
+            pct = (int)p; showFill = pct > 0;
+        }
+        fillColor = RGB(217, 119, 6);
+        if (!selected) textColor = RGB(154, 83, 5);
+    }
+
+    RECT track = { cell.left + 8, cell.top + 5, cell.right - 64, cell.bottom - 5 };
+    if (track.right - track.left < 40) track.right = track.left + 40;
+    if (track.bottom <= track.top + 2) { track.top = cell.top + 3; track.bottom = cell.bottom - 3; }
+    RECT labelRc = { track.right + 6, cell.top, cell.right - 8, cell.bottom };
+
+    COLORREF trackColor = selected ? RGB(220, 230, 242) : RGB(231, 235, 241);
+    HBRUSH trackBrush = CreateSolidBrush(trackColor);
+    if (trackBrush) { FillRect(hdc, &track, trackBrush); DeleteObject(trackBrush); }
+    HBRUSH borderBrush = CreateSolidBrush(RGB(165, 176, 190));
+    if (borderBrush) { FrameRect(hdc, &track, borderBrush); DeleteObject(borderBrush); }
+
+    RECT inner = { track.left + 1, track.top + 1, track.right - 1, track.bottom - 1 };
+    int innerW = inner.right - inner.left;
+    if (innerW > 0 && inner.bottom > inner.top) {
+        RECT fill = { inner.left, inner.top, inner.left, inner.bottom };
+        if (indeterminate) {
+            int segW = (std::min)(innerW, (std::max)(18, innerW / 4));
+            int travel = (std::max)(1, innerW - segW);
+            unsigned long long tick = GetTickCount64() / 14;
+            int cycle = (int)(tick % (unsigned long long)(travel * 2));
+            int offset = cycle <= travel ? cycle : travel * 2 - cycle;
+            fill.left += offset;
+            fill.right = fill.left + segW;
+        } else if (showFill) {
+            int fillW = innerW * pct / 100;
+            if (fillW < 1 && pct > 0) fillW = 1;
+            fill.right = fill.left + fillW;
+        }
+        if (fill.right > fill.left) {
+            HBRUSH fillBrush = CreateSolidBrush(fillColor);
+            if (fillBrush) { FillRect(hdc, &fill, fillBrush); DeleteObject(fillBrush); }
+        }
+    }
+
+    HFONT oldFont = (HFONT)SelectObject(hdc, g_font);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, textColor);
+    DrawTextW(hdc, label.c_str(), -1, &labelRc,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    if (oldFont) SelectObject(hdc, oldFont);
+}
+
+static LRESULT dlCustomDraw(DlState* st, NMLVCUSTOMDRAW* cd) {
+    DWORD stage = cd->nmcd.dwDrawStage;
+    if (stage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+    if (stage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
+    if (stage != (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) return CDRF_DODEFAULT;
+
+    int item = (int)cd->nmcd.dwItemSpec;
+    int col = cd->iSubItem;
+    if (item < 0 || item >= (int)st->rows.size()) return CDRF_DODEFAULT;
+    if (col != DL_COL_ACTION && col != DL_COL_PROGRESS) return CDRF_DODEFAULT;
+
+    RECT cell = {0};
+    cell.left = col;
+    if (!ListView_GetSubItemRect(st->list, item, col, LVIR_BOUNDS, &cell))
+        return CDRF_DODEFAULT;
+
+    bool selected = (ListView_GetItemState(st->list, item, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+    COLORREF bg = selected
+                    ? (GetFocus() == st->list ? GetSysColor(COLOR_HIGHLIGHT) : RGB(217, 224, 235))
+                    : GetSysColor(COLOR_WINDOW);
+    HDC hdc = cd->nmcd.hdc;
+    HBRUSH bgBrush = CreateSolidBrush(bg);
+    if (bgBrush) { FillRect(hdc, &cell, bgBrush); DeleteObject(bgBrush); }
+
+    int saved = SaveDC(hdc);
+    const std::shared_ptr<DlRow>& row = st->rows[item];
+    if (col == DL_COL_ACTION) {
+        int phase = row->phase.load();
+        std::wstring label = dlActionText(row, phase);
+        int kind = 1;
+        if (phase == (int)DlPhase::Done || (phase == (int)DlPhase::Idle && row->installed) ||
+            (dlIsActive(phase) && row->cancel.load())) kind = 0;
+        else if (dlIsActive(phase)) kind = 2;
+        dlDrawButton(hdc, cell, label, kind);
+    } else {
+        dlDrawProgress(hdc, cell, row, selected);
+    }
+    RestoreDC(hdc, saved);
+    return CDRF_SKIPDEFAULT;
 }
 
 static LRESULT CALLBACK DownloaderProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -2588,119 +2948,93 @@ static LRESULT CALLBACK DownloaderProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             st = new DlState();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)st);
             makeCtl(IDC_DL_LIST, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_BORDER |
-                    LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 16, 12, 560, 300, hwnd);
+                    LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 16, 12, 772, 355, hwnd);
             st->list = GetDlgItem(hwnd, IDC_DL_LIST);
-            ListView_SetExtendedListViewStyle(st->list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+            ListView_SetExtendedListViewStyle(st->list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES |
+                                               LVS_EX_DOUBLEBUFFER);
             LVCOLUMNW col = {0};
             col.mask = LVCF_TEXT | LVCF_WIDTH;
-            col.cx = 90;  col.pszText = (LPWSTR)L"组件"; ListView_InsertColumn(st->list, 0, &col);
-            col.cx = 250; col.pszText = (LPWSTR)L"条目"; ListView_InsertColumn(st->list, 1, &col);
-            col.cx = 80;  col.pszText = (LPWSTR)L"状态"; ListView_InsertColumn(st->list, 2, &col);
+            col.cx = 88;  col.pszText = (LPWSTR)L"组件"; ListView_InsertColumn(st->list, DL_COL_COMPONENT, &col);
+            col.cx = 230; col.pszText = (LPWSTR)L"条目"; ListView_InsertColumn(st->list, DL_COL_ENTRY, &col);
+            col.cx = 105; col.pszText = (LPWSTR)L"状态"; ListView_InsertColumn(st->list, DL_COL_STATUS, &col);
+            col.cx = 92;  col.pszText = (LPWSTR)L"下载"; ListView_InsertColumn(st->list, DL_COL_ACTION, &col);
+            col.cx = 250; col.pszText = (LPWSTR)L"进度"; ListView_InsertColumn(st->list, DL_COL_PROGRESS, &col);
 
-            st->progress = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE | WS_BORDER,
-                                           16, 320, 420, 20, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
-            SendMessageW(st->progress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
-            st->statusTxt = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                                            16, 348, 560, 20, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+            st->statusTxt = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE |
+                                            SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS,
+                                            16, 385, 650, 22, hwnd, nullptr,
+                                            GetModuleHandleW(nullptr), nullptr);
             SendMessageW(st->statusTxt, WM_SETFONT, (WPARAM)g_font, TRUE);
-
-            st->btnGo = makeCtl(IDC_DL_GO, L"BUTTON", L"下载", BS_PUSHBUTTON, 452, 316, 122, 28, hwnd);
-            st->btnCancel = makeCtl(IDC_DL_CANCEL, L"BUTTON", L"取消", BS_PUSHBUTTON, 452, 352, 122, 28, hwnd);
-            EnableWindow(st->btnCancel, FALSE);
-            st->btnClose = makeCtl(IDC_DL_CLOSE, L"BUTTON", L"关闭", BS_PUSHBUTTON, 452, 388, 122, 28, hwnd);
+            st->btnClose = makeCtl(IDC_DL_CLOSE, L"BUTTON", L"关闭", BS_PUSHBUTTON,
+                                    682, 381, 106, 30, hwnd);
 
             dlPopulate(*st);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            dlLayout(*st, rc.right - rc.left, rc.bottom - rc.top);
+            dlRefreshSummary(*st);
+            SetTimer(hwnd, DL_TIMER_REFRESH, 80, nullptr);
             return 0;
         }
         case WM_SIZE: {
-            if (st && st->list) {
-                int w = LOWORD(lParam);
-                MoveWindow(st->list, 16, 12, w - 32, 300, TRUE);
-                MoveWindow(st->progress, 16, 320, w - 200, 20, TRUE);
-                MoveWindow(st->statusTxt, 16, 348, w - 32, 20, TRUE);
+            if (st) dlLayout(*st, LOWORD(lParam), HIWORD(lParam));
+            return 0;
+        }
+        case WM_TIMER: {
+            if (st && wParam == DL_TIMER_REFRESH) {
+                dlPoll(hwnd);
+                return 0;
             }
             break;
         }
-        case WM_DL_STAGE: {
-            std::wstring stage((const wchar_t*)lParam);
-            free((void*)lParam);
-            if (st) st->stage = stage;
-            if (st) SetWindowTextW(st->statusTxt, (stage + L"  " + st->curName).c_str());
-            return 0;
-        }
-        case WM_DL_PROGRESS: {
-            if (st) {
-                DWORD done = (DWORD)wParam;
-                DWORD total = (DWORD)lParam;
-                if (total > 0) {
-                    // done is DWORD; done*100 overflows past ~42MB, so widen
-                    // before multiplying (postgresql zips are ~300MB)
-                    int pct = (int)((__int64)done * 100 / total);
-                    SendMessageW(st->progress, PBM_SETPOS, pct, 0);
-                    wchar_t buf[96];
-                    _snwprintf_s(buf, _countof(buf), _TRUNCATE, L"%s  %s  %u%%",
-                                 st->stage.c_str(), st->curName.c_str(), pct);
-                    SetWindowTextW(st->statusTxt, buf);
-                } else {
-                    int pct = (int)((done / 1024) % 100);
-                    SendMessageW(st->progress, PBM_SETPOS, pct, 0);
-                    wchar_t buf[96];
-                    _snwprintf_s(buf, _countof(buf), _TRUNCATE, L"%s  %s  %u KB",
-                                 st->stage.c_str(), st->curName.c_str(), done / 1024);
-                    SetWindowTextW(st->statusTxt, buf);
-                }
-            }
-            return 0;
-        }
-        case WM_DL_DONE: {
-            bool ok = (wParam != 0);
-            std::wstring err((const wchar_t*)lParam);
-            free((void*)lParam);
-            if (st) {
-                st->busy = false;
-                EnableWindow(st->btnGo, TRUE);
-                EnableWindow(st->btnClose, TRUE);
-                EnableWindow(st->btnCancel, FALSE);
-                if (ok) {
-                    SetWindowTextW(st->statusTxt, L"安装完成");
-                    dlPopulate(*st);
-                    ovLogAppend(L"组件下载安装完成: " + st->curName);
-                    // Refresh the version combos. This used to borrow WM_OP_DONE,
-                    // whose job is to clear a component's busy flag — posting it
-                    // here force-cleared all components and re-enabled their
-                    // buttons while a real start/stop was still running. Just ask
-                    // the pollers for fresh data instead.
-                    refreshOverview();
-                    kickStatusPoll();
-                    kickPm2Poll();
-                } else {
-                    SetWindowTextW(st->statusTxt, (L"失败: " + err).c_str());
-                    ovLogAppend(L"组件下载失败: " + st->curName + L" (" + err + L")");
-                }
-            }
-            return 0;
-        }
         case WM_COMMAND: {
             switch (LOWORD(wParam)) {
-                case IDC_DL_GO: dlStart(hwnd); break;
-                case IDC_DL_CANCEL:
-                    if (st && st->cancel) { *st->cancel = true; SetWindowTextW(st->statusTxt, L"正在取消..."); }
-                    break;
                 case IDC_DL_CLOSE: {
-                    if (st && st->busy.load()) { SetWindowTextW(st->statusTxt, L"正在下载，请先取消"); return 0; }
                     DestroyWindow(hwnd);
                     break;
                 }
             }
             return 0;
         }
+        case WM_NOTIFY: {
+            NMHDR* nh = (NMHDR*)lParam;
+            if (!st || !nh || nh->hwndFrom != st->list) break;
+            if (nh->code == NM_CUSTOMDRAW)
+                return dlCustomDraw(st, (NMLVCUSTOMDRAW*)nh);
+            if (nh->code == NM_CLICK) {
+                NMITEMACTIVATE* ia = (NMITEMACTIVATE*)nh;
+                if (ia->iItem >= 0 && ia->iItem < (int)st->rows.size() &&
+                    ia->ptAction.x != -1 && ia->ptAction.y != -1) {
+                    RECT cell = {0};
+                    cell.left = DL_COL_ACTION;
+                    if (ListView_GetSubItemRect(st->list, ia->iItem, DL_COL_ACTION,
+                                                LVIR_BOUNDS, &cell) &&
+                        PtInRect(&cell, ia->ptAction)) {
+                        dlActivate(hwnd, (size_t)ia->iItem);
+                    }
+                }
+                return 0;
+            }
+            // Deliberately ignore NM_DBLCLK: the first click already starts a
+            // download, and the second must not toggle the new "取消" button.
+            if (nh->code == NM_DBLCLK) return 0;
+            break;
+        }
         case WM_CLOSE: {
-            if (st && st->busy.load()) { SetWindowTextW(st->statusTxt, L"正在下载，请先取消"); return 0; }
             DestroyWindow(hwnd);
             return 0;
         }
         case WM_DESTROY: {
-            if (st) { delete st; SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); }
+            KillTimer(hwnd, DL_TIMER_REFRESH);
+            if (st) {
+                // Closing cancels every in-flight job. Workers hold shared_ptr
+                // to their DlRow and cancel work asynchronously; nothing in a
+                // worker points at this window or at DlState after this point.
+                for (const auto& row : st->rows)
+                    if (dlIsActive(row->phase.load())) row->cancel.store(true);
+                delete st;
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
             return 0;
         }
     }
@@ -2720,7 +3054,7 @@ static void showDownloaderDialog(HWND owner) {
     }
     HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"LNPPDownloader", L"下载组件",
                                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_SIZEBOX,
-                               0, 0, 610, 440, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+                               0, 0, 820, 480, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!dlg) return;
     centerOn(dlg, owner);
     modal_loop(dlg, owner);

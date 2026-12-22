@@ -220,27 +220,72 @@ std::vector<std::wstring> compVersions(Comp c) {
     return versions;
 }
 
-bool compVersionUsable(Comp c, const std::wstring& ver) {
-    if (ver.empty() || !dirExists(compBinDirVer(c, ver))) return false;
+bool compFilesUsable(Comp c, const std::wstring& root, std::wstring* missing) {
+    if (missing) missing->clear();
+    if (!dirExists(root)) {
+        if (missing) *missing = L"(组件目录)";
+        return false;
+    }
+    std::vector<std::wstring> required;
     switch (c) {
         case Comp::Nginx:
-            return fileExists(joinPath(compBinDirVer(c, ver), L"nginx.exe"));
+            required.push_back(L"nginx.exe");
+            break;
         case Comp::Postgresql:
-            return fileExists(joinPath(joinPath(compBinDirVer(c, ver), L"bin"), L"pg_ctl.exe"));
+            // initdb/postgres locate share\ relative to the executable. Without
+            // these seed files initdb fails with "postgres.bki does not exist",
+            // even though pg_ctl.exe alone used to make the version look usable.
+            required = {
+                L"bin\\pg_ctl.exe",
+                L"bin\\initdb.exe",
+                L"bin\\postgres.exe",
+                L"share\\postgres.bki",
+                L"share\\postgresql.conf.sample",
+                L"share\\pg_hba.conf.sample",
+                L"share\\information_schema.sql",
+                L"share\\system_constraints.sql",
+                L"share\\system_functions.sql",
+                L"share\\system_views.sql",
+                L"share\\snowball_create.sql",
+                L"share\\timezone\\UTC",
+                L"share\\tsearch_data\\english.stop",
+                L"share\\extension\\plpgsql.control",
+            };
+            break;
         case Comp::Redis:
-            return fileExists(joinPath(compBinDirVer(c, ver), L"redis-server.exe"));
+            required.push_back(L"redis-server.exe");
+            break;
         case Comp::Nodejs:
-            return fileExists(joinPath(compBinDirVer(c, ver), L"node.exe"));
+            required.push_back(L"node.exe");
+            break;
         case Comp::Php:
-            return fileExists(joinPath(compBinDirVer(c, ver), L"php-cgi.exe"));
+            required.push_back(L"php-cgi.exe");
+            break;
         case Comp::Mysql:
             // The official zip ships bin\mysqld.exe (not a flat mysqld.exe in
             // the version root), so a copied-over tree without bin\ is not an
             // install at all.
-            return fileExists(joinPath(joinPath(compBinDirVer(c, ver), L"bin"), L"mysqld.exe"));
+            required.push_back(L"bin\\mysqld.exe");
+            break;
         default:
             return false;
     }
+    bool ok = true;
+    for (const auto& rel : required) {
+        if (!fileExists(joinPath(root, rel))) {
+            ok = false;
+            if (missing) {
+                if (!missing->empty()) *missing += L"、";
+                *missing += rel;
+            }
+        }
+    }
+    return ok;
+}
+
+bool compVersionUsable(Comp c, const std::wstring& ver) {
+    if (ver.empty()) return false;
+    return compFilesUsable(c, compBinDirVer(c, ver));
 }
 
 ComponentStatus compStatusImpl(Comp c, bool quick) {
@@ -2793,6 +2838,13 @@ bool pgInit(Comp c, const std::wstring& ver, const std::wstring& user,
     // string, and every later psql connection would fail authentication.
     if (password.find_first_of(L"\r\n") != std::wstring::npos) {
         err = L"密码不能包含换行符";
+        return false;
+    }
+
+    std::wstring missing;
+    if (!compFilesUsable(c, compBinDirVer(c, ver), &missing)) {
+        err = L"PostgreSQL " + ver + L" 安装不完整，缺少文件: " + missing +
+              L"。请重新下载安装该版本后再初始化。";
         return false;
     }
 

@@ -74,6 +74,12 @@ bool dirIsUnder(const std::wstring& childDir, const std::wstring& parentDir);
 std::vector<std::wstring> compVersions(Comp c);
 // Natural descending version comparison used by compVersions ("1.30" > "1.9").
 bool naturalGt(const std::wstring& a, const std::wstring& b);
+// Validate the files of component `c` under an arbitrary root. `missing`, when
+// supplied, receives the required relative paths that are absent. Used for the
+// installed tree as well as the freshly extracted staging tree.
+bool compFilesUsable(Comp c, const std::wstring& root, std::wstring* missing = nullptr);
+// True only when bin\<comp>\<ver> contains the component's required runtime
+// files. PostgreSQL needs its share seed files, not just pg_ctl.exe.
 bool compVersionUsable(Comp c, const std::wstring& ver);
 ComponentStatus compStatus(Comp c);
 // Same as compStatus but never spawns helper processes (redis-cli / pm2);
